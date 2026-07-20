@@ -36,6 +36,11 @@ class Settings(BaseSettings):
 
     smtp: SMTPSettings
 
+    # Shared secret guarding POST /send. When set, callers must present it in
+    # the X-Channel-Token header; when empty (the default) /send is open to
+    # any in-cluster caller — the service is ClusterIP-only either way.
+    send_token: str | None = None
+
     app_host: str = "0.0.0.0"
     app_port: int = 8080
 

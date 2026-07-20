@@ -1,7 +1,9 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+import secrets
+
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, EmailStr
 
 from mailer import SMTPNotConfigured, send_email
@@ -60,8 +62,21 @@ async def root():
     return {"message": "📧 Qalby Email Channel is running"}
 
 
+def require_token(x_channel_token: str | None = Header(default=None)) -> None:
+    """Reject /send calls that lack the shared token, when one is configured.
+
+    Compared in constant time. A no-op when send_token is unset, so an
+    un-provisioned cluster keeps the endpoint open (ClusterIP-only anyway).
+    """
+    expected = settings.send_token
+    if not expected:
+        return
+    if not x_channel_token or not secrets.compare_digest(x_channel_token, expected):
+        raise HTTPException(status_code=401, detail="invalid or missing channel token")
+
+
 @app.post("/send", response_model=SendResponse)
-async def send(req: SendRequest) -> SendResponse:
+async def send(req: SendRequest, _: None = Depends(require_token)) -> SendResponse:
     """Relay a plain-text email to `to` from the configured admin sender."""
     try:
         await send_email(to=req.to, subject=req.subject, body=req.text)
