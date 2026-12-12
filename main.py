@@ -1,13 +1,13 @@
 import logging
+import secrets
 from contextlib import asynccontextmanager
 
-import secrets
-
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr
 
-from mailer import SMTPNotConfigured, send_email
-from settings import settings
+from mailer import SMTPNotConfigured, failure_detail, send_email
+from settings import SMTPInvalid, settings
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -18,7 +18,7 @@ class EndpointFilter(logging.Filter):
 
     def __init__(self, excluded_paths: list[str] | None = None):
         super().__init__()
-        self.excluded_paths = excluded_paths or ["/", "/health"]
+        self.excluded_paths = excluded_paths or ["/", "/health", "/healthz"]
 
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
@@ -33,9 +33,10 @@ logging.getLogger("uvicorn.access").addFilter(EndpointFilter())
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Raw values only: nothing is parsed at start, so no value can stop the pod.
     logger.info(
         "Email channel starting; sender=%s smtp_host=%s",
-        settings.smtp.sender,
+        settings.smtp.sender or "<unset>",
         settings.smtp.host or "<unset>",
     )
     yield
@@ -56,6 +57,7 @@ class SendResponse(BaseModel):
     to: EmailStr
 
 
+@app.get("/healthz")
 @app.get("/health")
 @app.get("/")
 async def root():
@@ -75,16 +77,28 @@ def require_token(x_channel_token: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="invalid or missing channel token")
 
 
-@app.post("/send", response_model=SendResponse)
-async def send(req: SendRequest, _: None = Depends(require_token)) -> SendResponse:
+@app.post(
+    "/send",
+    response_model=SendResponse,
+    responses={
+        502: {"description": "Delivery failed; detail is one fixed phrase."},
+        503: {"description": "SMTP not configured, or the smtp block is invalid."},
+    },
+)
+async def send(req: SendRequest, _: None = Depends(require_token)):
     """Relay a plain-text email to `to` from the configured admin sender."""
     try:
         await send_email(to=req.to, subject=req.subject, body=req.text)
     except SMTPNotConfigured:
         raise HTTPException(status_code=503, detail="SMTP is not configured")
-    except Exception as exc:  # surface delivery failures as 502
+    except SMTPInvalid as exc:
+        logger.warning("smtp block invalid: field=%s", exc.field)
+        return JSONResponse(
+            status_code=503, content={"error": "smtp_invalid", "field": exc.field}
+        )
+    except Exception as exc:  # surface delivery failures as 502, fixed words only
         logger.exception("failed to send email to %s", req.to)
-        raise HTTPException(status_code=502, detail=f"send failed: {exc}")
+        raise HTTPException(status_code=502, detail=failure_detail(exc))
     return SendResponse(ok=True, to=req.to)
 
 
