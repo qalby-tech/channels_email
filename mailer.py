@@ -21,6 +21,11 @@ TLS_FAILED = "TLS failed."
 RECIPIENT_REFUSED = "Recipient refused."
 SEND_FAILED = "Send failed."
 
+# Seconds aiosmtplib waits to connect and for each reply. Below tenant-api's
+# 15 s on the channel call, so a black-holed host or a STARTTLS client on an
+# implicit-TLS port ends here with a fixed word, not in the caller's timeout.
+SMTP_TIMEOUT = 10.0
+
 
 def _chain(exc: BaseException):
     seen: set[int] = set()
@@ -30,12 +35,29 @@ def _chain(exc: BaseException):
         exc = exc.__cause__ or exc.__context__
 
 
+def _in_starttls(exc: BaseException) -> bool:
+    """Whether aiosmtplib raised exc while running the STARTTLS command."""
+    tb = exc.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_name in ("starttls", "start_tls") and "aiosmtplib" in (
+            code.co_filename
+        ):
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def failure_detail(exc: BaseException) -> str:
     """Map a send failure to one of the fixed words."""
     chain = list(_chain(exc))
     # A handshake failure on implicit TLS arrives wrapped in SMTPConnectError,
     # so look down the whole chain for it first.
     if any(isinstance(e, (ssl.SSLError, ssl.CertificateError)) for e in chain):
+        return TLS_FAILED
+    # The server refused the STARTTLS command, timed out on it, or dropped
+    # the connection right after its reply.
+    if any(isinstance(e, aiosmtplib.SMTPException) and _in_starttls(e) for e in chain):
         return TLS_FAILED
     if isinstance(exc, aiosmtplib.SMTPAuthenticationError):
         return SIGNIN_REFUSED
@@ -63,7 +85,11 @@ def failure_detail(exc: BaseException) -> str:
 
 def smtp_kwargs(smtp: SMTPSettings) -> dict:
     """The aiosmtplib.send keywords for a validated smtp block."""
-    kwargs: dict = {"hostname": smtp.host, "port": smtp.port}
+    kwargs: dict = {
+        "hostname": smtp.host,
+        "port": smtp.port,
+        "timeout": SMTP_TIMEOUT,
+    }
     if smtp.username:
         kwargs["username"] = smtp.username
         kwargs["password"] = smtp.password or ""

@@ -32,6 +32,9 @@ the pod. Responses:
 - `502 {"detail": "<phrase>"}`: delivery failed. The phrase is one of
   `Connection refused.`, `Sign-in refused.`, `TLS failed.`,
   `Recipient refused.`, `Send failed.`; the server's own error is logged only.
+  The SMTP session waits at most 10 s to connect and for each reply (a host
+  that never answers is `Connection refused.`), and a refused or dropped
+  STARTTLS is `TLS failed.`.
 
 ## Configuration
 

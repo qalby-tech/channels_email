@@ -1,7 +1,10 @@
+import asyncio
 import os
+import socket
 import ssl
 import subprocess
 import sys
+import time
 
 import aiosmtplib
 import pytest
@@ -155,6 +158,7 @@ def test_mode_kwargs(load, monkeypatch, override, use_tls, start_tls):
     assert kwargs["start_tls"] is start_tls
     assert kwargs["hostname"] == "smtp.example.com"
     assert kwargs["port"] == 587
+    assert kwargs["timeout"] == 10.0
     assert "username" not in kwargs
     assert message["From"] == "admin@live-llm.com"
     assert message["To"] == "user@example.com"
@@ -281,6 +285,93 @@ def test_failure_mapping(load, monkeypatch, caplog, exc, detail):
     # The raw text stays in the server's log.
     assert CANARY in caplog.text
     assert client.get("/healthz").status_code == 200
+
+
+# ---- failure mapping against a real aiosmtplib session ----------------------
+
+
+def _serve(replies):
+    """An SMTP server on 127.0.0.1 answering each command from replies.
+
+    replies maps a command word to a reply line, or None to close the
+    connection after the previous reply.
+    """
+
+    async def handle(reader, writer):
+        writer.write(b"220 test ready\r\n")
+        await writer.drain()
+        while line := await reader.readline():
+            word = line.split()[0].upper().decode() if line.split() else ""
+            reply = replies.get(word, "502 nope")
+            if word == "EHLO" and word not in replies:
+                reply = "250-test\r\n250 STARTTLS"
+            if reply is None:
+                break
+            writer.write(reply.encode() + b"\r\n")
+            await writer.drain()
+            if replies.get(word + "+close"):
+                break
+        writer.close()
+
+    return asyncio.start_server(handle, "127.0.0.1", 0)
+
+
+def _real_send(load, replies, security):
+    async def run():
+        server = await _serve(replies)
+        port = server.sockets[0].getsockname()[1]
+        _, mods = load(
+            dict(
+                GOOD,
+                SMTP__HOST="127.0.0.1",
+                SMTP__PORT=str(port),
+                SMTP__SECURITY=security,
+            )
+        )
+        try:
+            await mods["mailer"].send_email("user@example.com", "Hi", "Hello")
+        except Exception as exc:  # noqa: BLE001
+            return mods["mailer"].failure_detail(exc)
+        finally:
+            server.close()
+        return "sent"
+
+    return asyncio.run(run())
+
+
+def test_starttls_refused_is_tls_failed(load):
+    assert _real_send(load, {"STARTTLS": "454 TLS not available"}, "starttls") == (
+        "TLS failed."
+    )
+
+
+def test_starttls_dropped_is_tls_failed(load):
+    replies = {"STARTTLS": "220 go ahead", "STARTTLS+close": True}
+    assert _real_send(load, replies, "starttls") == "TLS failed."
+
+
+def test_plain_sender_refused_stays_send_failed(load):
+    replies = {"EHLO": "250 test", "MAIL": "553 no"}
+    assert _real_send(load, replies, "none") == "Send failed."
+
+
+def test_silent_server_is_connection_refused_within_timeout(load, monkeypatch):
+    # Connects (the kernel accepts) but never greets: a STARTTLS client on
+    # an implicit-TLS port sees the same.
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        port = listener.getsockname()[1]
+        client, mods = load(dict(GOOD, SMTP__HOST="127.0.0.1", SMTP__PORT=str(port)))
+        monkeypatch.setattr(mods["mailer"], "SMTP_TIMEOUT", 0.5)
+        started = time.monotonic()
+        r = client.post("/send", json=MSG)
+        assert time.monotonic() - started < 5
+        assert r.status_code == 502
+        assert r.json() == {"detail": "Connection refused."}
+    finally:
+        listener.close()
 
 
 # ---- token guard unchanged ---------------------------------------------------
